@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server Load Monte Carlo</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:760px;margin:auto;padding:16px;background:#f6f7f9;color:#1c2430;line-height:1.5}
+section{background:#fff;border:1px solid #dde2ea;border-radius:10px;padding:14px;margin-top:14px;overflow-x:auto}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 8px}
+input{width:70px;padding:5px;font:inherit}
+button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:8px 14px;font:inherit;cursor:pointer}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{border-bottom:1px solid #dde2ea;padding:5px;text-align:right}
+tr.over{background:#fde2e2}
+</style>
+</head>
+<body>
+<h1>Server Load Monte Carlo</h1>
+<p>At what usage should we add servers? Made-up data: traffic starts at 800 and changes by -100 to +150 each minute. One server handles 100 users. We start with 10 servers and add 2, which take 3 minutes to start.</p>
+
+<section>
+<h2>1. Watch one day (15 minutes)</h2>
+Day number <input id="day" type="number" min="0" value="1">
+Limit % <input id="limit" type="number" min="40" max="100" step="5" value="80">
+<button id="show">Show</button>
+<table><thead><tr><th>Minute</th><th>Users</th><th>Running</th><th>Starting</th><th>Usage</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="summary"></p>
+<p>Red row = overload (more users than the running servers can handle).</p>
+</section>
+
+<section>
+<h2>2. Monte Carlo: 1,000 days</h2>
+<button id="run">Compare 80%, 70% and 60%</button>
+<table><thead><tr><th>Limit</th><th>Days with overload</th><th>Average cost (server-minutes)</th></tr></thead><tbody id="result"></tbody></table>
+</section>
+
+<script>
+// Same random number generator as Python, so results match step6.py
+function pythonRandom(seed) {
+  const mt = new Uint32Array(624);
+  mt[0] = 19650218;
+  for (let i = 1; i < 624; i++) mt[i] = Math.imul(1812433253, mt[i-1] ^ (mt[i-1] >>> 30)) + i;
+  let i = 1;
+  for (let k = 624; k; k--) {
+    mt[i] = (mt[i] ^ Math.imul(mt[i-1] ^ (mt[i-1] >>> 30), 1664525)) + seed;
+    if (++i >= 624) { mt[0] = mt[623]; i = 1; }
+  }
+  for (let k = 623; k; k--) {
+    mt[i] = (mt[i] ^ Math.imul(mt[i-1] ^ (mt[i-1] >>> 30), 1566083941)) - i;
+    if (++i >= 624) { mt[0] = mt[623]; i = 1; }
+  }
+  mt[0] = 0x80000000;
+  let index = 624;
+  function next() {
+    if (index >= 624) {
+      for (let j = 0; j < 624; j++) {
+        const y = (mt[j] & 0x80000000) | (mt[(j+1) % 624] & 0x7fffffff);
+        mt[j] = mt[(j+397) % 624] ^ (y >>> 1) ^ (y & 1 ? 0x9908b0df : 0);
+      }
+      index = 0;
+    }
+    let y = mt[index++];
+    y ^= y >>> 11;
+    y ^= (y << 7) & 0x9d2c5680;
+    y ^= (y << 15) & 0xefc60000;
+    return (y ^ (y >>> 18)) >>> 0;
+  }
+  // like random.randint(-100, 150)
+  return function change() {
+    let r = next() >>> 24;
+    while (r >= 251) r = next() >>> 24;
+    return r - 100;
+  };
+}
+
+// Same logic as run_day in step6.py
+function runDay(limit, seed) {
+  const change = pythonRandom(seed);
+  let traffic = 800, servers = 10, pending = 0, readyAt = 0, quiet = 0, overload = 0, cost = 0;
+  const rows = [];
+  for (let minute = 0; minute < 15; minute++) {
+    traffic += change();
+    if (pending > 0 && minute >= readyAt) { servers += pending; pending = 0; }
+    cost += servers + pending;
+    const usage = traffic / (servers * 100);
+    if (usage > 1) overload++;
+    const row = { minute, traffic, servers, usage };
+    if (usage > limit && pending === 0) { pending = 2; readyAt = minute + 3; }
+    row.pending = pending;
+    rows.push(row);
+    quiet = usage < 0.35 ? quiet + 1 : 0;
+    if (quiet >= 3 && servers > 10) { servers--; quiet = 0; }
+  }
+  return { overload, cost, rows };
+}
+
+function monteCarlo(limit) {
+  let badDays = 0, total = 0;
+  for (let day = 0; day < 1000; day++) {
+    const r = runDay(limit, day);
+    total += r.cost;
+    if (r.overload > 0) badDays++;
+  }
+  return { badDays, cost: total / 1000 };
+}
+
+const $ = id => document.getElementById(id);
+function showDay() {
+  const r = runDay($("limit").value / 100, Math.abs(Math.floor($("day").value)));
+  $("rows").innerHTML = r.rows.map(x =>
+    `<tr class="${x.usage > 1 ? "over" : ""}"><td>${x.minute}</td><td>${x.traffic}</td><td>${x.servers}</td><td>${x.pending}</td><td>${Math.round(x.usage * 100)}%</td></tr>`).join("");
+  $("summary").textContent = `Overloaded minutes: ${r.overload}. Cost: ${r.cost} server-minutes.`;
+}
+$("show").onclick = showDay;
+$("run").onclick = () => {
+  $("result").innerHTML = [0.8, 0.7, 0.6].map(l => {
+    const r = monteCarlo(l);
+    return `<tr><td>${Math.round(l * 100)}%</td><td>${r.badDays} of 1000</td><td>${r.cost.toFixed(1)}</td></tr>`;
+  }).join("");
+};
+showDay();
+</script>
+</body>
+</html>
